@@ -5,11 +5,11 @@ RequiresMountsFor=/boot /var/lib
 # before udev loads the drivers, so their first probe finds the firmware
 Before=systemd-udev-trigger.service
 After=systemd-remount-fs.service
-ConditionPathExists=/boot/@DEVICE_ID@-firmware.tar.zst
+ConditionPathExists=/boot/samsung-a17x-firmware.tar.zst
 
 [Service]
 Type=oneshot
-ExecStart=/usr/libexec/@DEVICE_ID@/firmware-import
+ExecStart=/usr/libexec/samsung-a17x/firmware-import
 
 [Install]
 WantedBy=sysinit.target

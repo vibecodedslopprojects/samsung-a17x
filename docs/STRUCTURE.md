@@ -16,7 +16,7 @@ README.md  LICENSE  CLAUDE.md
   skills/continue/        /continue: the next priority from /status, into the build loop
   skills/firmware-re/     stock firmware facts and reverse engineering
 .github/workflows/
-  check.yml               config, shell, Python and installer tests (every push / PR)
+  check.yml               config, shell, Python, tempboot and installer tests (every push / PR)
   images.yml              postmarketOS watcher + image builds + publishing
   pages.yml               release records and device.json on GitHub Pages
   bootchain.yml           boot-chain payload (bootchain.enabled)
@@ -31,6 +31,9 @@ scripts/
   config                  the only reader of config.toml (get, shell, json, channels, check)
   init-device             template -> port (once)
   new-signing-key         the update signing key pair (once)
+  tempboot                per-boot temp-root/kexec CLI (profiles, doctor, fetch, root, late-load, kexec)
+  tempboot-kexec          kexec-mod arm64 module + kexecctl build helper
+  tempboot-kexecctl.c     root helper compiled into static aarch64 kexecctl
   build-image             a local image build, the same steps as CI
   kernel-export           the kernel branch -> the kernel aport
   aport-checksum          sha512sums= without abuild
@@ -51,12 +54,13 @@ pmos/
 bootchain/                BOOT payload: build.sh, the vendored u-boot/ and uniLoader/
 initramfs/                bring-up Linux init (nolibc), optional
 docs/                     this, CONFIG, PORTING, RELEASES, INSTALL, STATUS,
-                          HARDWARE, PLAN, FIRMWARE, TESTPLAN, AGENT-HANDOFF
+                          HARDWARE, PLAN, FIRMWARE, TESTPLAN, TEMPBOOT, AGENT-HANDOFF
   re/                     reverse engineering notes, our own words (re/README.md)
 tests/
   config/                 scripts/config tests
   installer/              offline installer tests (mock tablet, mock server)
   firmware/               firmware tools tests (mock adb, synthetic images)
+  tempboot/               tempboot CLI/kexec helper tests (mock adb, local HTTP, offline)
 ```
 
 Not committed (`.gitignore`): `src/` (kernel, U-Boot, loader clones; the

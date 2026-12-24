@@ -1,13 +1,20 @@
-# Installing postmarketOS Duranium on the `<Device name>` (`<model>`)
+# Installing postmarketOS Duranium on the Samsung Galaxy A17 5G (`SM-A176U`)
 
-<!-- Port maintainers: replace every <placeholder> and every "see
-config.toml" with this device's values, then delete this comment. The last
-section lists what to fill in. -->
+> **Not installable yet.** There is no bootable kernel/DTB, no verified boot
+> chain and no validated `./setup.sh` run for this port; the device and kernel
+> aports are placeholders. Do not run the installer expecting a working
+> system. The only hardware-verified path in this repository is the per-boot
+> temp-root chain on the sister `SM-A176U1` (`A176U1UES5AZD2`) — see
+> [TEMPBOOT.md](TEMPBOOT.md). The rest of this page is the upstream
+> device-template installer guide and still contains `<placeholder>` values;
+> the `For port maintainers` section lists what is missing.
 
-`./setup.sh` installs postmarketOS Duranium (the UIs in `config.toml`,
-`[images] uis`) on a Samsung `<Device name>` **`<model>`** from a Linux PC,
-over the USB cable. It guides you through every step, waits for you where
-you have to press buttons on the tablet, and can always put Android back.
+`./setup.sh` is meant to install postmarketOS Duranium (the UIs in
+`config.toml`, `[images] uis`) on a Samsung Galaxy A17 5G **`SM-A176U`**
+from a Linux PC, over the USB cable. It guides you through every step, waits
+for you where you have to press buttons on the tablet, and can always put
+Android back. Its device hooks and partition policy have not been validated
+on this target.
 
 It is a development port: read [STATUS.md](STATUS.md) for what works.
 

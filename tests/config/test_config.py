@@ -26,11 +26,8 @@ def run(*args, text=None, env=None):
 
 
 def port(**over):
-    """The template's config.toml as a filled-in port."""
+    """This port's config.toml, optionally with overrides (template strings)."""
     t = (ROOT / "config.toml").read_text()
-    t = t.replace("template = true", "template = false")
-    t = t.replace('vendor = "vendor"', 'vendor = "samsung"').replace('codename = "codename"', 'codename = "testtab"')
-    t = t.replace('soc = "exynosxxxx"', 'soc = "exynos9999"')
     for a, b in over.items():
         t = t.replace(a, b)
     return t
@@ -43,13 +40,13 @@ class Config(unittest.TestCase):
 
     def test_derived(self):
         c = json.loads(run("json", text=port()).stdout)
-        self.assertEqual(c["device"]["id"], "samsung-testtab")
-        self.assertEqual(c["kernel"]["package"], "linux-postmarketos-exynos9999")
-        self.assertEqual(c["update"]["base"], "https://github.com/exynos-linux/device-template/releases/download/")
-        self.assertEqual(c["update"]["pages"], "https://exynos-linux.github.io/device-template")
-        self.assertEqual(c["update"]["channel_file"], "/usr/lib/samsung-testtab/update-channel")
-        self.assertEqual(c["bootchain"]["tag"], "samsung-testtab_bootchain")
-        self.assertEqual(c["installer"]["name"], "testtab-setup")
+        self.assertEqual(c["device"]["id"], "samsung-a17x")
+        self.assertEqual(c["kernel"]["package"], "linux-postmarketos-exynos1330")
+        self.assertEqual(c["update"]["base"], "https://github.com/exynos-linux/samsung-a17x/releases/download/")
+        self.assertEqual(c["update"]["pages"], "https://exynos-linux.github.io/samsung-a17x")
+        self.assertEqual(c["update"]["channel_file"], "/usr/lib/samsung-a17x/update-channel")
+        self.assertEqual(c["bootchain"]["tag"], "samsung-a17x_bootchain")
+        self.assertEqual(c["installer"]["name"], "a17x-setup")
 
     def test_fork_publishes_to_itself(self):
         c = json.loads(run("json", text=port(), env={"GITHUB_REPOSITORY": "Someone/fork"}).stdout)
@@ -58,8 +55,8 @@ class Config(unittest.TestCase):
 
     def test_channels(self):
         out = run("channels", text=port()).stdout.split("\n")
-        self.assertIn("phosh dev samsung-testtab_phosh_edge-dev", out)
-        self.assertIn("gnome release samsung-testtab_gnome_edge", out)
+        self.assertIn("phosh dev samsung-a17x_phosh_edge-dev", out)
+        self.assertIn("gnome release samsung-a17x_gnome_edge", out)
         out = run("channels", text=port(**{"release = true": "release = false"})).stdout
         self.assertNotIn(" release ", out)
         m = json.loads(run("matrix", text=port()).stdout)
@@ -69,7 +66,7 @@ class Config(unittest.TestCase):
         out = run("shell", text=port()).stdout
         env = subprocess.run(["bash", "-c", out + '\nprintf "%s|%s" "$CFG_DEVICE_NAME" "$CFG_IMAGES_UIS"'],
                              capture_output=True, text=True).stdout
-        self.assertEqual(env, "Example tablet|phosh gnome")
+        self.assertEqual(env, "Galaxy A17 5G|phosh gnome")
 
     def test_template_values_rejected_in_a_port(self):
         r = run("check", text=port(**{'vendor = "samsung"': 'vendor = "vendor"'}))

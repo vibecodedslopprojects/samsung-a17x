@@ -8,15 +8,15 @@
 # the owner's stock boot.img (scripts/installer/lib/bootimg.sh).
 
 deviceinfo_format_version="0"
-deviceinfo_name="@DEVICE_NAME@"
-deviceinfo_manufacturer="@VENDOR_NAME@"
-deviceinfo_codename="@DEVICE_ID@"
+deviceinfo_name="Samsung Galaxy A17 5G"
+deviceinfo_manufacturer="Samsung"
+deviceinfo_codename="samsung-a17x"
 deviceinfo_year=""
-deviceinfo_dtb="exynos/@SOC@-@CODENAME@"
+deviceinfo_dtb="exynos/exynos1330-a17x"
 deviceinfo_arch="aarch64"
 
 # Device related
-deviceinfo_chassis="@FORM_FACTOR@"
+deviceinfo_chassis="phone"
 deviceinfo_drm="true"
 deviceinfo_keyboard="false"
 deviceinfo_external_storage="true"

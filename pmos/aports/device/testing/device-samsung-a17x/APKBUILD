@@ -1,0 +1,74 @@
+# Reference: <https://postmarketos.org/devicepkg>
+#
+# The device package for Duranium. It must stay UI-neutral: anything for
+# one UI goes into a subpackage that installs itself with that UI
+# (install_if), so the same package serves every image (images.uis).
+# The USB debug layer is not a dependency: dev images add it
+# (images.dev_packages), release images leave it out.
+maintainer=""
+pkgname=device-samsung-a17x
+pkgdesc="Samsung Galaxy A17 5G"
+pkgver=1
+pkgrel=0
+url="https://github.com/exynos-linux/samsung-a17x"
+license="MIT"
+arch="aarch64"
+options="!check !archcheck !strip !tracedeps"
+depends="
+	$pkgname-initramfs=$pkgver-r$pkgrel
+	linux-postmarketos-exynos1330
+	postmarketos-base
+	systemd-boot
+	zstd
+	"
+makedepends="devicepkg-dev"
+subpackages="$pkgname-initramfs:initramfs"
+source="
+	deviceinfo
+	kernel-cmdline.conf
+	firmware-path.tmpfiles
+	firmware-import.sh
+	firmware-import.service
+	nested-gpt.rules
+	system-watchdog.conf
+	"
+
+build() {
+	devicepkg_build $startdir $pkgname
+}
+
+package() {
+	devicepkg_package $startdir $pkgname
+
+	# the owner's vendor firmware: imported from the ESP to the root
+	# partition (never in /usr, never in a published image)
+	install -Dm644 "$srcdir"/firmware-path.tmpfiles \
+		"$pkgdir"/usr/lib/tmpfiles.d/00-samsung-a17x-firmware-path.conf
+	install -Dm755 "$srcdir"/firmware-import.sh \
+		"$pkgdir"/usr/libexec/samsung-a17x/firmware-import
+	install -Dm644 "$srcdir"/firmware-import.service \
+		"$pkgdir"/usr/lib/systemd/system/samsung-a17x-firmware-import.service
+	mkdir -p "$pkgdir"/usr/lib/systemd/system/sysinit.target.wants
+	ln -s ../samsung-a17x-firmware-import.service \
+		"$pkgdir"/usr/lib/systemd/system/sysinit.target.wants/
+}
+
+initramfs() {
+	pkgdesc="$pkgdesc (initrd and early boot support)"
+	depends="kmod"
+
+	install -Dm644 "$srcdir"/nested-gpt.rules \
+		"$subpkgdir"/usr/lib/udev/rules.d/90-samsung-a17x-nested-gpt.rules
+	install -Dm644 "$srcdir"/system-watchdog.conf \
+		"$subpkgdir"/usr/lib/systemd/system.conf.d/50-samsung-a17x-watchdog.conf
+}
+
+sha512sums="
+484807b6635ff68a65a2d11ba886a81c211977ff6d0343fe9c874467fbe0267088e7e79def223b55b6229a07b7dd85545d8117880e2bc782ab33ff814b9ff8f8  deviceinfo
+b9133956459569319cb46895e8c76e75806c89dc61e378c9d20c8943c2f46eeb165614f98196f4b33974ab3d5b3be73a1204bc484db1c71ad75bace1fbc12152  kernel-cmdline.conf
+f8abfd66c30ecf37abbc9a7872de8d7152ff0289e81b144787aea04443b36a2559176f7aa7e7c2f505ba2cdb02b154d8302bece275bee67e678cf1080a13cfaa  firmware-path.tmpfiles
+6aa33f9e4736a40a271de7e4bc805672ffdbcb2f77655519b2557f7ca08e161cdd104bb0ff97fdded5cdad7e1796348a783ff124e0d760c496501d46ec3e8fe4  firmware-import.sh
+40cd81c84b70a5f46e8556558a0417bc9ce61fe379af0fbca3ca798a8e62650ba750c80fc91b2071ce41b5b8e21ac13da7cc17fcf2e3736a8809ae6e498dc268  firmware-import.service
+84dea5ddb56b6a94ffb0fcbe6896518cd5fd94a72d739657ad87245b26e79f6a71e41f1e9a9df48b93f5ae9d70894ff11e29df844413a9bc10301dc4dff58295  nested-gpt.rules
+0a1257830e299798eed25df8c1471f62bb48c0ece49daa652c0f98f98603b92cc842526aca6c8d98fe26595a5ee608b3c901b8434360505d355080bad6f4b40e  system-watchdog.conf
+"

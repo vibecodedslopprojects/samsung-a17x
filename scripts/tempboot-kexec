@@ -1,0 +1,287 @@
+#!/bin/bash
+# Build kexec-mod (arm64) and the static aarch64 kexecctl helper against a
+# prepared physwizz/A176B kernel build. Run from the repo; needs make, git and
+# an arm64 toolchain. See docs/TEMPBOOT.md.
+#
+#   scripts/tempboot-kexec [--kernel-src DIR] [--build-dir DIR]
+#                          [--kexec-src DIR] [--out DIR]
+#                          [--build-kernel] [--jobs N]
+#
+# Run with --help for the full option list, pinned commits and the known
+# arm64 blockers on this Samsung 5.15 GKI target.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+
+KERNEL_URL=https://github.com/physwizz/A176B.git
+KERNEL_COMMIT=fa45e27b5c6a40391ff213ef7086495cdbcae732
+KEXEC_URL=https://github.com/crosbreaker/kexec.git
+KEXEC_COMMIT=d7dfa9c164dae13c48a7416cde38c2bf6dd3a553
+KERNEL_VERSION=5.15.180-android13-3-32407857
+LOCALVERSION=-android13-3-32407857
+DEFCONFIG=s5e8535-a17xxx_defconfig
+
+die() { echo "tempboot-kexec: $*" >&2; exit 1; }
+warn() { echo "tempboot-kexec: warning: $*" >&2; }
+log() { echo "tempboot-kexec: $*"; }
+
+usage() {
+	cat <<'EOF'
+scripts/tempboot-kexec - build kexec-mod (arm64) and the static kexecctl helper
+
+  scripts/tempboot-kexec [options]
+
+Builds two external kernel modules against a prepared arm64 kernel build:
+  KEXEC_SRC/kernel/kexec_mod.ko              -> OUT/kexec_mod.ko
+  KEXEC_SRC/kernel/arch/arm64/kexec_mod_arm64.ko -> OUT/kexec_mod_arm64.ko
+and compiles scripts/tempboot-kexecctl.c statically for aarch64 -> OUT/kexecctl.
+
+Pinned source trees (cloned if missing; existing trees are used with a warning
+when HEAD differs from the pin or the tree is not a git checkout):
+  kernel  https://github.com/physwizz/A176B @ fa45e27b5c6a40391ff213ef7086495cdbcae732
+  kexec   https://github.com/crosbreaker/kexec @ d7dfa9c164dae13c48a7416cde38c2bf6dd3a553
+
+Options:
+  --kernel-src DIR   kernel source tree (default src/tempboot/A176B)
+  --build-dir DIR    prepared kernel output (Module.symvers and
+                     include/generated/autoconf.h); with --build-kernel this
+                     is O= (default src/tempboot/A176B-build)
+  --kexec-src DIR    crosbreaker/kexec checkout (default src/tempboot/kexec)
+  --out DIR          output directory (default firmware/tempboot/kexec; must be gitignored)
+  --build-kernel     first run defconfig s5e8535-a17xxx_defconfig and Image
+                     with O=DIR to produce Module.symvers; needs an arm64
+                     LLVM/clang toolchain in PATH
+  --jobs N           parallel jobs for --build-kernel (default nproc)
+  -h, --help         this text
+
+Build environment:
+  The module make is invoked as:
+    make -C KEXEC_SRC/kernel KERNEL_SRC=... KERNEL_BUILD=... ARCH=arm64 KERNEL_COMPAT=5.x \
+      KERNEL_VERSION=5.15.180-android13-3-32407857 LOCALVERSION=-android13-3-32407857 ...
+  LLVM, CC, CROSS_COMPILE, CLANG_TRIPLE, HOSTCC, HOSTLD, LD, AR, NM, OBJCOPY,
+  OBJDUMP, STRIP and LLVM_IAS are propagated from the environment when set
+  (export LLVM=1 or CC=.../CROSS_COMPILE=... to match the kernel's compiler; the
+  target kernel is clang-built). Both modules' vermagic must contain
+  5.15.180-android13-3-32407857 or the build fails.
+  kexecctl is compiled with NDK clang (ANDROID_NDK_HOME, --target=aarch64-linux-android35)
+  or aarch64-linux-gnu-gcc, flags -O2 -static -Wall -Wextra -Werror.
+  Paths with spaces break Kbuild; put source, build dir and out outside such paths.
+
+Known arm64 blockers on this Samsung 5.15 GKI target (not fixed by building):
+  - kexec_mod_arm64.ko and kexec_mod.ko share no EXPORT_SYMBOL: cross-module
+    symbols stay unresolved.
+  - machine_kexec_post_load() is never called by classic kexec_load, so
+    kimage->arch.kern_reloc stays 0; kimage->arch.dtb_mem is never assigned.
+  - EL2/RKP/DEFEX, the idmap trampoline and the hyp shim (detect_el2=1,
+    shim_hyp=0) are unverified on this device; finit_module still checks
+    vermagic, modversion CRCs, CFI and the module signature policy.
+Loading is attempted only later by scripts/tempboot kexec run under the
+payload's per-boot root helper; nothing here touches the device or bootloader.
+EOF
+}
+
+KERNEL_SRC=$ROOT/src/tempboot/A176B
+BUILD_DIR=$ROOT/src/tempboot/A176B-build
+KEXEC_SRC=$ROOT/src/tempboot/kexec
+OUT=$ROOT/firmware/tempboot/kexec
+JOBS=${JOBS:-}
+BUILD_KERNEL=0
+
+while [ $# -gt 0 ]; do
+	case $1 in
+	--kernel-src) KERNEL_SRC=${2:?--kernel-src needs a directory}; shift ;;
+	--kernel-src=*) KERNEL_SRC=${1#*=} ;;
+	--build-dir) BUILD_DIR=${2:?--build-dir needs a directory}; shift ;;
+	--build-dir=*) BUILD_DIR=${1#*=} ;;
+	--kexec-src) KEXEC_SRC=${2:?--kexec-src needs a directory}; shift ;;
+	--kexec-src=*) KEXEC_SRC=${1#*=} ;;
+	--out) OUT=${2:?--out needs a directory}; shift ;;
+	--out=*) OUT=${1#*=} ;;
+	--jobs) JOBS=${2:?--jobs needs a number}; shift ;;
+	--jobs=*) JOBS=${1#*=} ;;
+	--build-kernel) BUILD_KERNEL=1 ;;
+	-h | --help) usage; exit 0 ;;
+	*) die "unknown option $1 (try --help)" ;;
+	esac
+	shift
+done
+
+if [ -z "$JOBS" ]; then
+	JOBS=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
+fi
+case $JOBS in
+'' | *[!0-9]* | 0) die "--jobs must be a positive integer: $JOBS" ;;
+esac
+
+command -v make >/dev/null 2>&1 || die "missing tool: make"
+command -v git >/dev/null 2>&1 || die "missing tool: git"
+
+mkdir -p "$OUT" || die "cannot create output directory $OUT"
+OUT=$(cd "$OUT" && pwd)
+if git -C "$ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+	case "$OUT" in
+	"$ROOT"/*)
+		rel=${OUT#"$ROOT"/}
+		if ! git -C "$ROOT" check-ignore -q -- "$rel/x"; then
+			die "$OUT is not gitignored: choose an ignored --out (default firmware/tempboot/kexec)"
+		fi
+		;;
+	esac
+fi
+
+ensure_tree() {
+	local dir=$1 url=$2 commit=$3 label=$4 head
+	if [ ! -e "$dir" ]; then
+		log "cloning $label into $dir"
+		mkdir -p "$(dirname "$dir")" || die "cannot create parent of $dir"
+		git clone --filter=blob:none --no-checkout "$url" "$dir" || die "git clone $url failed"
+		if ! git -C "$dir" checkout -q "$commit" 2>/dev/null; then
+			git -C "$dir" fetch -q origin "$commit" || die "cannot fetch $label commit $commit"
+			git -C "$dir" checkout -q "$commit" || die "cannot check out $label commit $commit"
+		fi
+		return 0
+	fi
+	[ -d "$dir" ] || die "$dir is not a directory"
+	if git -C "$dir" rev-parse --git-dir >/dev/null 2>&1; then
+		head=$(git -C "$dir" rev-parse HEAD 2>/dev/null || echo "?")
+		if [ "$head" != "$commit" ]; then
+			warn "$label at $dir is at $head, pinned $commit: continuing with the existing tree (untested on this commit)"
+		fi
+	else
+		warn "$label at $dir is not a git checkout: continuing (cannot verify pinned $commit)"
+	fi
+}
+
+ensure_tree "$KERNEL_SRC" "$KERNEL_URL" "$KERNEL_COMMIT" "kernel"
+ensure_tree "$KEXEC_SRC" "$KEXEC_URL" "$KEXEC_COMMIT" "kexec"
+
+KERNEL_SRC=$(cd "$KERNEL_SRC" && pwd) || die "cannot enter kernel source $KERNEL_SRC"
+KEXEC_SRC=$(cd "$KEXEC_SRC" && pwd) || die "cannot enter kexec source $KEXEC_SRC"
+mkdir -p "$BUILD_DIR" || die "cannot create build dir $BUILD_DIR"
+BUILD_DIR=$(cd "$BUILD_DIR" && pwd)
+
+if [ ! -f "$KERNEL_SRC/arch/arm64/configs/$DEFCONFIG" ]; then
+	warn "$KERNEL_SRC/arch/arm64/configs/$DEFCONFIG not found (is --kernel-src the physwizz/A176B tree?)"
+fi
+
+if [ "$BUILD_KERNEL" = 1 ]; then
+	KARGS=(ARCH=arm64)
+	if [ -n "${LLVM:-}" ] && [ "$LLVM" != 0 ]; then
+		KARGS+=("LLVM=$LLVM")
+	elif [ -n "${CC:-}" ]; then
+		KARGS+=("CC=$CC")
+	else
+		KARGS+=("LLVM=1")
+	fi
+	if [ -n "${CROSS_COMPILE:-}" ]; then
+		KARGS+=("CROSS_COMPILE=$CROSS_COMPILE")
+	fi
+	if [ -n "${CLANG_TRIPLE:-}" ]; then
+		KARGS+=("CLANG_TRIPLE=$CLANG_TRIPLE")
+	fi
+	KARGS+=("LOCALVERSION=$LOCALVERSION")
+	log "kernel: make O=$BUILD_DIR ${KARGS[*]} $DEFCONFIG"
+	make -C "$KERNEL_SRC" O="$BUILD_DIR" "${KARGS[@]}" "$DEFCONFIG" || die "kernel defconfig failed"
+	log "kernel: building Image with -j$JOBS (this takes a while)"
+	make -C "$KERNEL_SRC" O="$BUILD_DIR" "${KARGS[@]}" -j"$JOBS" Image || die "kernel Image build failed"
+fi
+
+[ -s "$BUILD_DIR/Module.symvers" ] || die "prepared kernel build missing $BUILD_DIR/Module.symvers: run scripts/tempboot-kexec --build-kernel (needs LLVM/clang), or pass --build-dir pointing at a complete kernel build"
+[ -s "$BUILD_DIR/include/generated/autoconf.h" ] || die "prepared kernel build missing $BUILD_DIR/include/generated/autoconf.h: generate the kernel config and build first (--build-kernel), or pass --build-dir"
+
+MAKE_VARS=()
+for v in LLVM CC CROSS_COMPILE CLANG_TRIPLE HOSTCC HOSTLD LD AR NM OBJCOPY OBJDUMP STRIP LLVM_IAS; do
+	val=$(printenv "$v" 2>/dev/null || true)
+	if [ -n "$val" ] && { [ "$v" != LLVM ] || [ "$val" != 0 ]; }; then
+		MAKE_VARS+=("$v=$val")
+	fi
+done
+
+log "building kexec modules for $KERNEL_VERSION (LOCALVERSION=$LOCALVERSION, KERNEL_COMPAT=5.x, ARCH=arm64)"
+make -C "$KEXEC_SRC/kernel" \
+	KERNEL_SRC="$KERNEL_SRC" \
+	KERNEL_BUILD="$BUILD_DIR" \
+	ARCH=arm64 \
+	KERNEL_COMPAT=5.x \
+	KERNEL_VERSION="$KERNEL_VERSION" \
+	LOCALVERSION="$LOCALVERSION" \
+	"${MAKE_VARS[@]}" \
+	|| die "building kexec modules failed (KERNEL_SRC=$KERNEL_SRC KERNEL_BUILD=$BUILD_DIR)"
+
+KO_MAIN=$KEXEC_SRC/kernel/kexec_mod.ko
+KO_ARM64=$KEXEC_SRC/kernel/arch/arm64/kexec_mod_arm64.ko
+[ -s "$KO_MAIN" ] || die "make succeeded but $KO_MAIN was not produced"
+[ -s "$KO_ARM64" ] || die "make succeeded but $KO_ARM64 was not produced"
+
+get_vermagic() {
+	local ko=$1 vm=
+	if command -v modinfo >/dev/null 2>&1; then
+		vm=$(modinfo -F vermagic "$ko" 2>/dev/null | head -n 1 || true)
+	fi
+	if [ -z "$vm" ] && command -v readelf >/dev/null 2>&1; then
+		vm=$(readelf -p .modinfo "$ko" 2>/dev/null | sed -n 's/.*vermagic=\([^[:cntrl:]]*\).*/\1/p' | head -n 1 || true)
+	fi
+	if [ -z "$vm" ]; then
+		vm=$(LC_ALL=C grep -a -o 'vermagic=[0-9A-Za-z._+-]*' "$ko" 2>/dev/null | head -n 1 | cut -d= -f2- || true)
+	fi
+	printf '%s\n' "$vm"
+}
+
+check_vermagic() {
+	local ko=$1 vm
+	vm=$(get_vermagic "$ko")
+	if [ -z "$vm" ]; then
+		die "no vermagic found in $ko"
+	fi
+	case "$vm" in
+	*"$KERNEL_VERSION"*) log "vermagic ok: $(basename "$ko"): $vm" ;;
+	*) die "vermagic mismatch in $ko: '$vm' does not contain $KERNEL_VERSION (check KERNEL_VERSION/LOCALVERSION and that --build-dir is the prepared build of this kernel)" ;;
+	esac
+}
+
+check_vermagic "$KO_MAIN"
+check_vermagic "$KO_ARM64"
+
+compile_kexecctl() {
+	local out=$1 src="$ROOT/scripts/tempboot-kexecctl.c" clang=
+	[ -f "$src" ] || die "missing helper source $src"
+	if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" ]; then
+		clang=$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -maxdepth 4 -type f \( -name clang -o -name clang.exe \) 2>/dev/null | sort | tail -n 1 || true)
+		if [ -n "$clang" ]; then
+			"$clang" --target=aarch64-linux-android35 -O2 -static -Wall -Wextra -Werror -o "$out" "$src" \
+				|| die "compiling kexecctl with NDK clang failed ($clang)"
+			log "kexecctl: static aarch64 via $clang (--target=aarch64-linux-android35)"
+			return 0
+		fi
+		warn "ANDROID_NDK_HOME is set but no clang was found under $ANDROID_NDK_HOME/toolchains/llvm/prebuilt"
+	fi
+	if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+		aarch64-linux-gnu-gcc -O2 -static -Wall -Wextra -Werror -o "$out" "$src" \
+			|| die "compiling kexecctl with aarch64-linux-gnu-gcc failed"
+		log "kexecctl: static aarch64 via aarch64-linux-gnu-gcc"
+		return 0
+	fi
+	die "no aarch64 C compiler for kexecctl: set ANDROID_NDK_HOME (NDK clang, target API 35) or install aarch64-linux-gnu-gcc"
+}
+
+compile_kexecctl "$OUT/kexecctl"
+cp -f "$KO_MAIN" "$OUT/kexec_mod.ko" || die "cannot copy $KO_MAIN to $OUT"
+cp -f "$KO_ARM64" "$OUT/kexec_mod_arm64.ko" || die "cannot copy $KO_ARM64 to $OUT"
+
+warn "arm64 blockers remain (built, NOT boot-verified on this Samsung 5.15 GKI target):"
+warn "  - no EXPORT_SYMBOL between kexec_mod_arm64.ko and kexec_mod.ko (unresolved cross-module symbols)"
+warn "  - machine_kexec_post_load() is never called: kimage->arch.kern_reloc stays 0"
+warn "  - kimage->arch.dtb_mem is never assigned on the classic kexec_load path"
+warn "  - EL2/RKP/DEFEX, idmap trampoline and hyp shim (detect_el2=1, shim_hyp=0) are unverified"
+warn "  - finit_module still checks vermagic, modversion CRCs, CFI and signature policy"
+
+log "outputs in $OUT:"
+for f in kexec_mod.ko kexec_mod_arm64.ko kexecctl; do
+	[ -s "$OUT/$f" ] || die "missing output $OUT/$f"
+	if command -v sha256sum >/dev/null 2>&1; then
+		log "  $f  $(stat -c '%s' "$OUT/$f" 2>/dev/null || echo '?') bytes  sha256 $(sha256sum "$OUT/$f" | cut -d' ' -f1)"
+	else
+		log "  $f"
+	fi
+done
+log "next: scripts/tempboot kexec stage --kernel IMAGE --dtb DTB --initramfs INITRD --tools-dir $OUT"

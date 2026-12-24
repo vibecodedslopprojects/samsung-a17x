@@ -1,0 +1,873 @@
+#!/usr/bin/env python3
+"""Per-boot temp-root and kexec boot helper for the Galaxy A17 5G (a17x).
+
+    scripts/tempboot profiles
+    scripts/tempboot doctor [--profile NAME]
+    scripts/tempboot fetch [--profile NAME]
+    scripts/tempboot root [--profile NAME] [--timeout SEC] [--interval SEC]
+    scripts/tempboot late-load [--profile NAME]
+    scripts/tempboot kexec build [tempboot-kexec args...]
+    scripts/tempboot kexec stage --kernel IMAGE --dtb DTB --initramfs INITRD
+                                 [--tools-dir DIR] [--remote-dir DIR]
+    scripts/tempboot kexec run [--remote-dir DIR] [--modules-only | --unload |
+                                --entry HEX --segment FILE=PHYS ...] [--exec]
+
+This never flashes a partition, never unlocks the bootloader and never
+writes outside gitignored firmware/ and the phone's /data/local/tmp.
+The payload is the exact-firmware CVE-2026-43499 pair published in
+SokolskyNikita/Root-My-Galaxy-Payloads PR #426, verified on Samsung
+Galaxy A17 5G SM-A176U1 running A176U1UES5AZD2. Root lasts until reboot.
+
+ADB      path to adb (a *.py path runs under this Python interpreter).
+CONFIG   alternate config.toml (honoured by scripts/config).
+Needs Python 3.11+ and adb on PATH (or ADB set). Nothing else.
+"""
+import argparse
+import hashlib
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+ADB = os.environ.get("ADB", "adb")
+
+# Pinned payload sources: SokolskyNikita/Root-My-Galaxy-Payloads PR #426,
+# head caa212486386ef1f933214c65bb7c533ba5d3f9d. Raw URLs are immutable.
+BASE_URL = "https://raw.githubusercontent.com/SokolskyNikita/Root-My-Galaxy-Payloads/caa212486386ef1f933214c65bb7c533ba5d3f9d"
+
+# Hardware-verified target: PR #426 docs/SM-A176U1-A176U1UES5AZD2.md
+# (2026-10-23, attempt 2; attempt 1 panicked at PI/MCAST and rebooted).
+# Exact firmware only: the payload offsets come from this kernel Image.
+PROFILES = {
+    "a17x-A176U1UES5AZD2": {
+        "model": "SM-A176U1",
+        "device": "a17x",
+        "firmware": "A176U1UES5AZD2",
+        "bootloader": "A176USQS5AZD2",
+        "kernel": "5.15.180-android13-3-32407857",
+        "fingerprint": "samsung/a17xue/a17x:16/BP2A.250605.031.A3/A176U1UES5AZD2_OYM5AZD2:user/release-keys",
+        "android": "16",
+        "sdk": "36",
+        "verified": "2026-10-23, exact SM-A176U1, clean boot, attempt 2 (attempt 1 rebooted)",
+        "note": "sister model SM-A176U1 only; exact firmware A176U1UES5AZD2",
+        "artifacts": {
+            "app": {
+                "path": "artifacts/a17x-A176U1UES5AZD2/cve-2026-43499-app.so",
+                "size": 130224,
+                "sha256": "258b4ecb6b6f317a7282e1030b44185ba3807c7e9c699ff81204bf786058616b",
+            },
+            "root": {
+                "path": "artifacts/a17x-A176U1UES5AZD2/cve-2026-43499-root",
+                "size": 27072,
+                "sha256": "be5a00fbf1dcce576fa5f18df99cdada9aa6918ef6cab0807495923b60e23b5d",
+            },
+            "ksud": {
+                "path": "kernelsu/ksud-a17x-A176U1UES5AZD2-ksu331",
+                "size": 5133632,
+                "sha256": "cf0d0ae003640b509f605b8e290bd02902ac1dfdb5053dc58fb74b7a7c9d56a5",
+            },
+            "ksu_ko": {
+                "path": "kernelsu/android13-5.15_kernelsu-a17x-A176U1UES5AZD2-ksu331.ko",
+                "size": 390712,
+                "sha256": "97cda22acd04989ab677031f562e3bb80be0732191e6b944942728022bcef7c1",
+            },
+        },
+    },
+}
+
+HELPER = "/data/local/tmp/cve-2026-43499-root"
+REMOTE_APP = "/data/local/tmp/a17x.so"
+REMOTE_LOG = "/data/local/tmp/a17x.log"
+REMOTE_KSUD = "/data/local/tmp/ksud-s25u-kdp"
+REMOTE_STAGE = "/data/local/tmp/tempboot"
+ARM64_IMAGE_MAGIC = 0x644D5241
+FDT_MAGIC = 0xD00DFEED
+INITRAMFS_MAGICS = (
+    (b"\x1f\x8b", "gzip"),
+    (b"\xfd7zXZ\x00", "xz"),
+    (b"\x28\xb5\x2f\xfd", "zstd"),
+    (b"\x04\x22\x4d\x18", "lz4"),
+    (b"070701", "cpio newc"),
+    (b"070702", "cpio crc"),
+)
+REMOTE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./+-]+$")
+PROP_RE = re.compile(r"^\[([^\]]+)\]:\s*\[(.*)\]\s*$")
+
+
+class TempbootError(Exception):
+    def __init__(self, message, code=1):
+        super().__init__(message)
+        self.code = code
+
+
+def fail(message, code=1):
+    raise TempbootError(message, code)
+
+
+def display_path(path):
+    p = Path(path)
+    try:
+        return p.resolve().relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        return str(p)
+
+
+# --- config and cache -------------------------------------------------------
+
+def cfg(key):
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "config"), "get", key],
+        cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if r.returncode != 0:
+        fail(f"scripts/config get {key} failed: {(r.stderr or r.stdout).strip()}")
+    return r.stdout.strip()
+
+
+def firmware_dir():
+    rel = cfg("firmware.dir")
+    if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+        fail(f"firmware.dir {rel!r} is not a repo-relative path")
+    return ROOT / rel
+
+
+def cache_dir(profile_name):
+    return firmware_dir() / "tempboot" / profile_name
+
+
+def gitignored(repo_rel):
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(ROOT), "check-ignore", "-q", "--", f"{repo_rel.rstrip('/')}/x"],
+            capture_output=True,
+        )
+    except OSError:
+        return True
+    # 128: not a git checkout (a release tarball) - nothing can be committed
+    return r.returncode in (0, 128)
+
+
+def guard_cache_gitignored(cache):
+    try:
+        rel = cache.resolve().relative_to(ROOT.resolve()).as_posix()
+    except ValueError:
+        fail(f"{cache} is outside the repo: firmware.dir must stay inside the repo")
+    if not gitignored(rel):
+        fail(f"{cache} is not gitignored: refusing to write payloads where git could commit them")
+
+
+def artifact_path(cache, spec):
+    return cache / spec["path"].rsplit("/", 1)[-1]
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def is_elf_aarch64(path):
+    try:
+        with open(path, "rb") as f:
+            h = f.read(20)
+    except OSError:
+        return False
+    return (
+        len(h) >= 20
+        and h[:4] == b"\x7fELF"
+        and h[4] == 2  # ELFCLASS64
+        and h[5] == 1  # ELFDATA2LSB
+        and int.from_bytes(h[18:20], "little") == 183  # EM_AARCH64
+    )
+
+
+def artifact_problem(path, spec):
+    if not path.is_file():
+        return "missing"
+    size = path.stat().st_size
+    if size != spec["size"]:
+        return f"size {size} != expected {spec['size']}"
+    got = sha256_file(path)
+    if got != spec["sha256"]:
+        return f"sha256 {got} != expected {spec['sha256']}"
+    if not is_elf_aarch64(path):
+        return "not a 64-bit little-endian aarch64 ELF"
+    return None
+
+
+# --- adb --------------------------------------------------------------------
+
+def adb_command():
+    if ADB.lower().endswith(".py"):
+        return [sys.executable, ADB]
+    return [ADB]
+
+
+def run_adb(*args, timeout=30):
+    try:
+        r = subprocess.run(
+            [*adb_command(), *args], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "", f"adb timed out after {timeout:g}s"
+    except OSError as x:
+        return 127, "", f"cannot run adb ({ADB}): {x}"
+    return r.returncode, r.stdout, r.stderr
+
+
+def parse_props(text):
+    props = {}
+    for line in text.splitlines():
+        m = PROP_RE.match(line.rstrip("\r"))
+        if m:
+            props[m.group(1)] = m.group(2)
+    return props
+
+
+def read_facts():
+    rc, out, err = run_adb("get-state", timeout=15)
+    state = out.strip() or err.strip()
+    if rc != 0 or out.strip() != "device":
+        blob = (out + "\n" + err).lower()
+        if "unauthorized" in blob:
+            fail("device unauthorized: unlock the phone and accept the USB debugging prompt ('Allow') on its screen, then retry")
+        if "offline" in blob:
+            fail("device offline: reconnect the USB cable, unlock the phone and retry")
+        fail(f"adb cannot reach the device (get-state: {state or f'rc {rc}'})")
+    rc, out, err = run_adb("shell", "getprop", timeout=30)
+    if rc != 0:
+        fail(f"adb shell getprop failed: {(err or out).strip()}")
+    props = parse_props(out)
+    rc, out, err = run_adb("shell", "uname -r", timeout=15)
+    kernel = out.strip().splitlines()[0].strip() if rc == 0 and out.strip() else ""
+    if not kernel:
+        fail(f"adb shell uname -r failed: {(err or out).strip()}")
+    return props, kernel
+
+
+def run_helper(sh_cmd, timeout=30):
+    # The helper takes its command as one -c argument; keep the quoting simple.
+    if any(c in sh_cmd for c in '"`$\\\n'):
+        fail(f"internal: unsafe characters in helper command: {sh_cmd!r}")
+    return run_adb("shell", f'{HELPER} -c "{sh_cmd}"', timeout=timeout)
+
+
+def adb_push(local, remote):
+    rc, out, err = run_adb("push", str(local), remote, timeout=300)
+    if rc != 0:
+        fail(f"adb push {local} -> {remote} failed: {(err or out).strip()}")
+
+
+def adb_chmod(remote, mode):
+    rc, out, err = run_adb("shell", f"chmod {mode} {remote}", timeout=15)
+    if rc != 0:
+        fail(f"chmod {mode} {remote} failed: {(err or out).strip()}")
+
+
+def log_tail(lines=20):
+    rc, out, err = run_adb("shell", f"tail -n {lines} {REMOTE_LOG} 2>/dev/null", timeout=15)
+    text = out.strip()
+    if rc != 0 or not text:
+        return f"{REMOTE_LOG}: (empty or unreadable)"
+    return f"{REMOTE_LOG} tail:\n{text}"
+
+
+# --- profiles / doctor ------------------------------------------------------
+
+def pick_profile(name):
+    if not PROFILES:
+        fail("no payload profile is configured", 2)
+    if name is None:
+        if len(PROFILES) != 1:
+            fail(f"choose --profile: {', '.join(sorted(PROFILES))}", 2)
+        name = next(iter(PROFILES))
+    if name not in PROFILES:
+        fail(f"unknown profile {name!r}; known: {', '.join(sorted(PROFILES))}", 2)
+    return name, PROFILES[name]
+
+
+def match_profile(profile, props, kernel):
+    checks = (
+        ("model (ro.product.model)", profile["model"], props.get("ro.product.model", "")),
+        ("device (ro.product.device)", profile["device"], props.get("ro.product.device", "")),
+        ("firmware (ro.build.PDA)", profile["firmware"], props.get("ro.build.PDA", "")),
+        ("bootloader (ro.bootloader)", profile["bootloader"], props.get("ro.bootloader", "")),
+        ("fingerprint (ro.build.fingerprint)", profile["fingerprint"], props.get("ro.build.fingerprint", "")),
+        ("android (ro.build.version.release)", profile["android"], props.get("ro.build.version.release", "")),
+        ("sdk (ro.build.version.sdk)", profile["sdk"], props.get("ro.build.version.sdk", "")),
+        ("kernel (uname -r)", profile["kernel"], kernel),
+    )
+    return [f"{label}: device {got!r}, profile needs {want!r}" for label, want, got in checks if got != want]
+
+
+def model_note(model, firmware):
+    if model == "SM-A176U":
+        return ("SM-A176U has no published temp-root payload. Only the sister SM-A176U1 on exact "
+                "firmware A176U1UES5AZD2 is hardware-verified; the payload is exact-firmware bound.")
+    if model == "SM-A176B":
+        return ("SM-A176B (Root My Galaxy PR #188) is not hardware-verified for this port and is not "
+                "wired into tempboot; do not assume it matches A176U1UES5AZD2.")
+    if model == "SM-A176U1" and firmware and firmware != "A176U1UES5AZD2":
+        return (f"SM-A176U1 on {firmware}: no published payload for this firmware. The profile is exact "
+                "to A176U1UES5AZD2 only; offsets must be re-derived, never reused on a nearby build.")
+    return None
+
+
+def cmd_profiles(args):
+    print("profiles (exact firmware only; payload offsets are bound to one kernel Image):")
+    for name, p in PROFILES.items():
+        print(f"{name}: {p['model']} / {p['firmware']}  ({p.get('note', '')})")
+        print(f"  verified: {p['verified']}")
+        print(f"  device={p['device']} android={p['android']} sdk={p['sdk']} kernel={p['kernel']} bootloader={p['bootloader']}")
+        print(f"  fingerprint: {p['fingerprint']}")
+        print(f"  base: {BASE_URL}")
+        for key, spec in p["artifacts"].items():
+            print(f"  {key:<10} {spec['path']}  {spec['size']} bytes  sha256 {spec['sha256']}")
+    print("note: SM-A176U has no published payload; only the verified SM-A176U1 firmware is profiled.")
+    return 0
+
+
+def cmd_doctor(args):
+    names = [args.profile] if args.profile else list(PROFILES)
+    if args.profile and args.profile not in PROFILES:
+        fail(f"unknown profile {args.profile!r}; known: {', '.join(sorted(PROFILES)) or '(none)'}", 2)
+    try:
+        props, kernel = read_facts()
+    except TempbootError as e:
+        print(f"tempboot: {e}", file=sys.stderr)
+        return e.code
+
+    print("device: model={} device={} android={} sdk={}".format(
+        props.get("ro.product.model", "?"), props.get("ro.product.device", "?"),
+        props.get("ro.build.version.release", "?"), props.get("ro.build.version.sdk", "?")))
+    print("firmware: PDA={} bootloader={}".format(
+        props.get("ro.build.PDA", "?"), props.get("ro.bootloader", "?")))
+    print(f"fingerprint: {props.get('ro.build.fingerprint', '?')}")
+    print(f"kernel: {kernel}")
+    print("boot: warranty_bit={} flash.locked={} verifiedbootstate={}".format(
+        props.get("ro.boot.warranty_bit", "?"), props.get("ro.boot.flash.locked", "?"),
+        props.get("ro.boot.verifiedbootstate", "?")))
+
+    matched = False
+    for name in names:
+        mism = match_profile(PROFILES[name], props, kernel)
+        if mism:
+            print(f"profile {name}: mismatch ({len(mism)} field(s))")
+            for m in mism:
+                print(f"  - {m}")
+        else:
+            matched = True
+            print(f"profile {name}: MATCH ({PROFILES[name]['model']} / {PROFILES[name]['firmware']})")
+    note = model_note(props.get("ro.product.model", ""), props.get("ro.build.PDA", ""))
+    if note:
+        print(f"note: {note}")
+
+    rc, out, _ = run_adb("shell", "getenforce", timeout=15)
+    enforce = out.strip() if rc == 0 and out.strip() else "?"
+    rc, out, _ = run_adb("shell", "cat /proc/modules", timeout=15)
+    mods = {ln.split()[0] for ln in out.splitlines() if ln.split()} if rc == 0 else set()
+    dev_kexec = run_adb("shell", "[ -e /dev/kexec ]", timeout=15)[0] == 0
+    helper_present = run_adb("shell", f"[ -x {HELPER} ]", timeout=15)[0] == 0
+    if not helper_present:
+        print(f"helper: {HELPER} absent")
+    else:
+        hrc, hout, _ = run_helper("id", timeout=10)
+        if hrc == 0 and "uid=0(root)" in hout:
+            print(f"helper: {HELPER} present, live temp-root (uid=0(root), getenforce={enforce})")
+        else:
+            print(f"helper: {HELPER} present, not live")
+    print(f"selinux: getenforce={enforce}; kernelsu={'loaded' if 'kernelsu' in mods else 'not loaded'}")
+    print(f"kexec: /dev/kexec {'present' if dev_kexec else 'absent'} (module loading is unverified on Samsung 5.15 GKI; docs/TEMPBOOT.md)")
+
+    for name in names:
+        p = PROFILES[name]
+        cache = firmware_dir() / "tempboot" / name
+        states = []
+        for key, spec in p["artifacts"].items():
+            why = artifact_problem(artifact_path(cache, spec), spec)
+            states.append(f"{key}={'ok' if why is None else why}")
+        print(f"cache {display_path(cache)}: " + ", ".join(states))
+
+    if not matched:
+        print("next: no profile matches this device; nothing was pushed (see the note above)", file=sys.stderr)
+        return 1
+    print("next: scripts/tempboot fetch -> root [-> late-load] | kexec build -> kexec stage -> kexec run")
+    return 0
+
+
+# --- fetch ------------------------------------------------------------------
+
+def _download(url, part, expected_size):
+    req = urllib.request.Request(url, headers={"User-Agent": "samsung-a17x-tempboot/1"})
+    written = 0
+    with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
+        while True:
+            chunk = resp.read(1 << 16)
+            if not chunk:
+                break
+            written += len(chunk)
+            if expected_size and written > expected_size:
+                raise ValueError(f"download larger than the expected {expected_size} bytes")
+            out.write(chunk)
+
+
+def cmd_fetch(args):
+    name, p = pick_profile(args.profile)
+    cache = cache_dir(name)
+    guard_cache_gitignored(cache)
+    cache.mkdir(parents=True, exist_ok=True)
+    print(f"{name}: cache {display_path(cache)}")
+    for key, spec in p["artifacts"].items():
+        dest = artifact_path(cache, spec)
+        why = artifact_problem(dest, spec)
+        if why is None:
+            print(f"cached {dest.name} ({spec['size']} bytes, sha256 {spec['sha256']})")
+            continue
+        if dest.exists():
+            print(f"re-fetch {dest.name}: {why}")
+        url = f"{BASE_URL.rstrip('/')}/{spec['path']}"
+        part = dest.with_name(dest.name + ".part")
+        try:
+            try:
+                if part.exists():
+                    part.unlink()
+                _download(url, part, spec["size"])
+            except (OSError, ValueError) as x:
+                fail(f"fetch {url} failed: {x}")
+            got = artifact_problem(part, spec)
+            if got is not None:
+                fail(f"downloaded {url} failed verification: {got} "
+                     f"(want {spec['size']} bytes, sha256 {spec['sha256']}, aarch64 ELF)")
+            os.replace(part, dest)
+        finally:
+            if part.exists():
+                part.unlink()
+        print(f"ok {dest.name} ({spec['size']} bytes, sha256 {spec['sha256']})")
+    print(f"fetched into {display_path(cache)} (gitignored; never commit)")
+    return 0
+
+
+# --- root -------------------------------------------------------------------
+
+def ensure_artifact(cache, profile, key, profile_name):
+    spec = profile["artifacts"][key]
+    why = artifact_problem(artifact_path(cache, spec), spec)
+    if why is not None:
+        fail(f"cached {key} artifact is {why}: run scripts/tempboot fetch --profile {profile_name}")
+    return artifact_path(cache, spec)
+
+
+def print_boot_state():
+    rc, out, _ = run_adb("shell", "getprop", timeout=15)
+    if rc != 0:
+        return
+    pr = parse_props(out)
+    print("boot: warranty_bit={} flash.locked={} verifiedbootstate={}".format(
+        pr.get("ro.boot.warranty_bit", "?"), pr.get("ro.boot.flash.locked", "?"),
+        pr.get("ro.boot.verifiedbootstate", "?")))
+
+
+def cmd_root(args):
+    if args.timeout <= 0:
+        fail("--timeout must be > 0", 2)
+    if args.interval < 0:
+        fail("--interval must be >= 0", 2)
+    name, p = pick_profile(args.profile)
+    props, kernel = read_facts()
+    mism = match_profile(p, props, kernel)
+    if mism:
+        note = model_note(props.get("ro.product.model", ""), props.get("ro.build.PDA", ""))
+        detail = "\n  - ".join(mism)
+        msg = ("device does not match the exact tested target for profile " + name + ":\n  - " + detail
+               + "\nNothing was pushed; the payload is exact-firmware bound.")
+        if note:
+            msg += "\nnote: " + note
+        fail(msg)
+
+    rc, out, _ = run_helper("id", timeout=15)
+    if rc == 0 and "uid=0(root)" in out:
+        fail("temp-root is already live on this boot: do not rerun the exploit (helper returned uid=0(root)); "
+             "reboot to clear it")
+
+    cache = cache_dir(name)
+    app = ensure_artifact(cache, p, "app", name)
+    root = ensure_artifact(cache, p, "root", name)
+
+    rc, out, err = run_adb("shell", "cat /proc/sys/kernel/random/boot_id", timeout=15)
+    if rc != 0 or not out.strip():
+        fail(f"cannot read /proc/sys/kernel/random/boot_id: {(err or out).strip()}")
+    boot_id = out.strip().splitlines()[0].strip()
+
+    print(f"{name}: exact target matched ({p['model']}, {p['firmware']}, {kernel}); pushing payload")
+    adb_push(app, REMOTE_APP)
+    adb_chmod(REMOTE_APP, "644")
+    adb_push(root, HELPER)
+    adb_chmod(HELPER, "755")
+
+    launch = (
+        "nohup env SLIDE_SOURCE=tracefs EXPLOIT_ATTEMPTS=1 P0_ATTEMPT_TIMEOUT_SEC=115 "
+        "EXPLOIT_ATTEMPT_TIMEOUT_SEC=5400 "
+        f"{HELPER} --run-payload {REMOTE_APP} {HELPER} {REMOTE_LOG} >/dev/null 2>&1 &"
+    )
+    rc, out, err = run_adb("shell", launch, timeout=30)
+    if rc != 0:
+        fail(f"launching the payload failed: {(err or out).strip()}")
+    print(f"payload launched (tracefs slide, 1 attempt, P0 timeout 115s); polling up to {args.timeout:g}s")
+
+    deadline = time.monotonic() + args.timeout
+    while time.monotonic() < deadline:
+        rc, out, _ = run_adb("shell", "cat /proc/sys/kernel/random/boot_id", timeout=15)
+        if rc == 0 and out.strip():
+            now = out.strip().splitlines()[0].strip()
+            if now != boot_id:
+                fail("device rebooted while waiting for root (boot_id changed): the payload most likely "
+                     "panicked at PI/MCAST. Nothing was written to any partition.\n" + log_tail())
+        rc, out, _ = run_helper("id; getenforce", timeout=15)
+        if rc == 0 and "uid=0(root)" in out:
+            print("temp-root live (per boot; bootloader and partitions untouched):")
+            print(out.strip())
+            print_boot_state()
+            return 0
+        time.sleep(max(0.01, args.interval))
+    fail(f"timed out after {args.timeout:g}s waiting for temp-root (no reboot detected)\n" + log_tail())
+
+
+# --- KernelSU late-load -----------------------------------------------------
+
+def cmd_late_load(args):
+    name, p = pick_profile(args.profile)
+    rc, out, _ = run_helper("id", timeout=15)
+    if rc != 0 or "uid=0(root)" not in out:
+        fail("no live helper root: KernelSU late-load needs the payload's per-boot root; run scripts/tempboot root first")
+
+    rc, out, _ = run_adb("shell", "cat /proc/modules", timeout=15)
+    mods = {ln.split()[0] for ln in out.splitlines() if ln.split()} if rc == 0 else set()
+    if "kernelsu" in mods:
+        fail("kernelsu is already loaded on this boot (late-load was already applied)")
+
+    cache = cache_dir(name)
+    ksud = ensure_artifact(cache, p, "ksud", name)
+    adb_push(ksud, REMOTE_KSUD)
+    adb_chmod(REMOTE_KSUD, "755")
+
+    # Run the helper from adb shell, not from a root context: its --late-load
+    # path enters /system/bin/logcat over the loader to get past DEFEX.
+    rc, out, err = run_adb("shell", f"{HELPER} --late-load", timeout=180)
+    if rc != 0:
+        fail(f"late-load failed (helper rc={rc}): {(out + err).strip() or 'no output'}")
+
+    rc, out, err = run_adb("shell", "grep kernelsu /proc/modules", timeout=15)
+    if rc != 0 or "kernelsu" not in out:
+        fail("late-load verification failed: kernelsu is not in /proc/modules "
+             f"(helper returned 0; {(out + err).strip() or 'no output'})")
+    rc, out, err = run_adb("shell", "getenforce", timeout=15)
+    enforce = out.strip()
+    if rc != 0 or enforce != "Enforcing":
+        fail(f"late-load verification failed: getenforce is {enforce!r}, want 'Enforcing'")
+
+    print("KernelSU late-load verified: kernelsu in /proc/modules, SELinux Enforcing")
+    print("per boot only; the payload helper socket is closed now (no more root-helper steps this boot)")
+    print("matching KernelSU Manager v3.3.1 (32680, UAPI 5); module versionCode 331; ksud path /data/local/tmp/ksud-s25u-kdp")
+    return 0
+
+
+# --- kexec ------------------------------------------------------------------
+
+def bash_path(path):
+    # Git Bash and WSL both inherit the native cwd as a POSIX directory, but
+    # not a native Windows path argument; a relative POSIX path works in both.
+    if os.name != "nt":
+        return str(path)
+    try:
+        return Path(os.path.relpath(Path(path).resolve(), Path.cwd().resolve())).as_posix()
+    except ValueError:
+        return Path(path).as_posix()
+
+
+def cmd_kexec_build(extra):
+    helper = ROOT / "scripts" / "tempboot-kexec"
+    if not helper.is_file():
+        fail(f"missing build helper: {helper}")
+    try:
+        r = subprocess.run(["bash", bash_path(helper), *extra])
+    except FileNotFoundError:
+        fail("bash is required to run scripts/tempboot-kexec")
+    return r.returncode
+
+
+def check_remote_path(path, what):
+    if not REMOTE_PATH_RE.fullmatch(path) or ".." in path.split("/"):
+        fail(f"bad {what}: {path!r} (want an absolute path of letters, digits, _ . / + - with no '..')", 2)
+
+
+def check_kernel_image(path):
+    if not path.is_file():
+        fail(f"kernel Image missing: {path}")
+    size = path.stat().st_size
+    if size < 0x40:
+        fail(f"{path}: too small for an arm64 Linux Image ({size} bytes; need at least 64)")
+    with open(path, "rb") as f:
+        f.seek(0x38)
+        raw = f.read(4)
+    magic = int.from_bytes(raw, "little")
+    if magic != ARM64_IMAGE_MAGIC:
+        fail(f"{path}: not an arm64 Linux Image (magic at 0x38 is 0x{magic:08x}, want 0x{ARM64_IMAGE_MAGIC:08x})")
+
+
+def check_dtb(path):
+    if not path.is_file():
+        fail(f"DTB missing: {path}")
+    size = path.stat().st_size
+    with open(path, "rb") as f:
+        h = f.read(8)
+    if len(h) < 8:
+        fail(f"{path}: too small for a flattened device tree ({size} bytes)")
+    magic = int.from_bytes(h[0:4], "big")
+    if magic != FDT_MAGIC:
+        fail(f"{path}: not a flattened device tree (magic 0x{magic:08x}, want 0x{FDT_MAGIC:08x})")
+    totalsize = int.from_bytes(h[4:8], "big")
+    if totalsize < 40 or totalsize > size:
+        fail(f"{path}: DTB totalsize {totalsize} is invalid for a {size}-byte file")
+
+
+def check_initramfs(path):
+    if not path.is_file():
+        fail(f"initramfs missing: {path}")
+    size = path.stat().st_size
+    if size == 0:
+        fail(f"{path}: initramfs is empty")
+    with open(path, "rb") as f:
+        h = f.read(6)
+    if not any(h.startswith(m) for m, _ in INITRAMFS_MAGICS):
+        fail(f"{path}: not a recognizable initramfs archive (want gzip, xz, zstd, lz4 or cpio magic)")
+
+
+def cmd_kexec_stage(args):
+    remote = args.remote_dir.rstrip("/")
+    check_remote_path(remote, "--remote-dir")
+    tools = Path(args.tools_dir) if args.tools_dir else firmware_dir() / "tempboot" / "kexec"
+
+    kernel = Path(args.kernel)
+    dtb = Path(args.dtb)
+    initramfs = Path(args.initramfs)
+    check_kernel_image(kernel)
+    check_dtb(dtb)
+    check_initramfs(initramfs)
+    for tool_name in ("kexec_mod_arm64.ko", "kexec_mod.ko", "kexecctl"):
+        f = tools / tool_name
+        if not f.is_file():
+            fail(f"missing tool {display_path(f)}: build it with scripts/tempboot kexec build")
+        if not is_elf_aarch64(f):
+            fail(f"{f}: not a 64-bit little-endian aarch64 ELF (want a kernel module or static kexecctl)")
+
+    pushes = [
+        (kernel, "Image"),
+        (dtb, "dtb"),
+        (initramfs, "initramfs"),
+        (tools / "kexec_mod_arm64.ko", "kexec_mod_arm64.ko"),
+        (tools / "kexec_mod.ko", "kexec_mod.ko"),
+        (tools / "kexecctl", "kexecctl"),
+    ]
+    for src, dest_name in pushes:
+        adb_push(src, f"{remote}/{dest_name}")
+    adb_chmod(f"{remote}/kexecctl", "755")
+    print(f"staged {len(pushes)} files to {remote}/:")
+    for src, dest_name in pushes:
+        print(f"  {dest_name:<20} <- {display_path(src)} ({src.stat().st_size} bytes)")
+    print("next: scripts/tempboot kexec run --entry <hex> --segment <file>=<phys> ... (physical addresses are never guessed)")
+    return 0
+
+
+def parse_hex_addr(text, what):
+    t = text[2:] if text[:2].lower() == "0x" else text
+    if not t or not re.fullmatch(r"[0-9a-fA-F]+", t):
+        fail(f"{what} must be a hex address, got {text!r}", 2)
+    v = int(t, 16)
+    if v <= 0 or v > (1 << 64) - 1:
+        fail(f"{what} is out of range: {text!r}", 2)
+    return v
+
+
+def cmd_kexec_run(args):
+    remote = args.remote_dir.rstrip("/")
+    check_remote_path(remote, "--remote-dir")
+    if args.unload and (args.modules_only or args.entry is not None or args.segment or args.do_exec):
+        fail("--unload cannot be combined with other actions", 2)
+    if args.modules_only and (args.entry is not None or args.segment or args.do_exec):
+        fail("--modules-only cannot be combined with --entry/--segment/--exec", 2)
+
+    load_specs = []
+    entry = 0
+    if not args.modules_only and not args.unload:
+        if args.entry is None:
+            fail("kexec run needs an explicit --entry HEX and at least one --segment FILE=PHYS "
+                 "(physical addresses are never guessed)", 2)
+        entry = parse_hex_addr(args.entry, "--entry")
+        if not args.segment:
+            fail("kexec run needs at least one explicit --segment FILE=PHYS (physical addresses are never guessed)", 2)
+        for seg in args.segment:
+            if "=" not in seg:
+                fail(f"--segment must be FILE=PHYS, got {seg!r}", 2)
+            path_part, _, phys_part = seg.partition("=")
+            if not path_part:
+                fail(f"--segment must be FILE=PHYS, got {seg!r}", 2)
+            phys = parse_hex_addr(phys_part, f"--segment {path_part} address")
+            rpath = path_part if "/" in path_part else f"{remote}/{path_part}"
+            check_remote_path(rpath, "--segment path")
+            load_specs.append((rpath, phys))
+
+    rc, out, _ = run_helper("id", timeout=15)
+    if rc != 0 or "uid=0(root)" not in out:
+        fail("no live helper root: run scripts/tempboot root first "
+             "(kexecctl must run as root under the payload helper)")
+
+    ctl = f"{remote}/kexecctl"
+    if args.unload:
+        rc, out, err = run_helper(f"{ctl} unload", timeout=30)
+        if rc != 0:
+            fail(f"kexecctl unload failed: {(out + err).strip() or f'rc {rc}'}")
+        print(out.strip() or "unload: ok")
+        return 0
+
+    rc, out, err = run_helper(
+        f"test -f {ctl} && test -f {remote}/kexec_mod_arm64.ko && test -f {remote}/kexec_mod.ko", timeout=15)
+    if rc != 0:
+        fail(f"missing staged files under {remote} (kexecctl, kexec_mod_arm64.ko, kexec_mod.ko): "
+             "run scripts/tempboot kexec stage --kernel ... --dtb ... --initramfs ... first")
+
+    rc, out, err = run_helper("cat /proc/modules", timeout=15)
+    if rc != 0:
+        fail(f"cannot list /proc/modules through helper root: {(out + err).strip()}")
+    mods = {ln.split()[0] for ln in out.splitlines() if ln.split()}
+    for mod, ko, params in (
+        ("kexec_mod_arm64", "kexec_mod_arm64.ko", "detect_el2=1"),
+        ("kexec_mod", "kexec_mod.ko", ""),
+    ):
+        if mod in mods:
+            print(f"module {mod}: already loaded")
+            continue
+        cmd = f"{ctl} modload {remote}/{ko}" + (f" {params}" if params else "")
+        rc, out, err = run_helper(cmd, timeout=60)
+        if rc != 0:
+            fail(f"modload {ko} failed: {(out + err).strip() or f'rc {rc}'} "
+                 "(if files are missing, run scripts/tempboot kexec stage)")
+        print(out.strip() or f"modload {ko}: ok")
+
+    rc, out, err = run_helper("test -e /dev/kexec", timeout=15)
+    if rc != 0:
+        fail("module verification failed: /dev/kexec is absent after loading kexec_mod_arm64 and kexec_mod")
+    rc, out, err = run_helper(f"{ctl} loaded", timeout=15)
+    loaded = out.strip()
+    if rc != 0 or loaded not in ("0", "1"):
+        fail(f"module verification failed: kexecctl loaded returned rc={rc}, output {loaded!r} (want 0 or 1)")
+    print(f"modules: kexec_mod_arm64 + kexec_mod loaded, /dev/kexec present, kexec_loaded={loaded}")
+    if args.modules_only:
+        return 0
+
+    cmd = f"{ctl} load --entry {hex(entry)}" + "".join(f" {rpath}={hex(phys)}" for rpath, phys in load_specs)
+    rc, out, err = run_helper(cmd, timeout=120)
+    if rc != 0:
+        fail(f"kexecctl load failed: {(out + err).strip() or f'rc {rc}'}")
+    print(out.strip())
+    rc, out, err = run_helper(f"{ctl} loaded", timeout=15)
+    if rc != 0 or out.strip() != "1":
+        fail(f"load verification failed: kexec_loaded is {out.strip()!r} after kexecctl load returned 0 (want '1')")
+    print("image staged in kernel memory; nothing jumps until kexecctl exec")
+    if args.do_exec:
+        print("exec: jumping to the loaded image now (the device should leave Android)...")
+        rc, out, err = run_helper(f"{ctl} exec", timeout=60)
+        if rc != 0:
+            fail(f"kexecctl exec failed: {(out + err).strip() or f'rc {rc}'}")
+        print(out.strip() or "exec returned without output")
+    return 0
+
+
+# --- CLI --------------------------------------------------------------------
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        prog="tempboot", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    def add_profile(p):
+        p.add_argument("--profile", choices=sorted(PROFILES), default=None,
+                       help="payload profile (default: the only configured one)")
+
+    p = sub.add_parser("profiles", help="list exact firmware profiles and pinned artifacts")
+    p.set_defaults(func=cmd_profiles)
+
+    p = sub.add_parser("doctor", help="read-only device, helper, KernelSU, kexec and cache report")
+    add_profile(p)
+    p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("fetch", help="download and verify the pinned payload into firmware/tempboot/")
+    add_profile(p)
+    p.set_defaults(func=cmd_fetch)
+
+    p = sub.add_parser("root", help="push the exact-firmware payload and wait for per-boot temp-root")
+    add_profile(p)
+    p.add_argument("--timeout", type=float, default=600.0, help="seconds to wait for root (default 600)")
+    p.add_argument("--interval", type=float, default=2.0, help="poll interval in seconds (default 2)")
+    p.set_defaults(func=cmd_root)
+
+    p = sub.add_parser("late-load", help="load KernelSU on top of a live helper root")
+    add_profile(p)
+    p.set_defaults(func=cmd_late_load)
+
+    pk = sub.add_parser("kexec", help="build, stage and run the kexec-mod loader")
+    ksub = pk.add_subparsers(dest="kexec_command", required=True)
+
+    p = ksub.add_parser("build", help="forward args to scripts/tempboot-kexec")
+    p.add_argument("helper_args", nargs=argparse.REMAINDER, help="arguments for scripts/tempboot-kexec")
+    p.set_defaults(func=lambda ns: cmd_kexec_build(ns.helper_args))
+
+    p = ksub.add_parser("stage", help="validate and push Image, DTB, initramfs, modules and kexecctl")
+    p.add_argument("--kernel", required=True, help="arm64 Linux Image (magic 0x644d5241 at 0x38)")
+    p.add_argument("--dtb", required=True, help="flattened device tree for the secondary kernel")
+    p.add_argument("--initramfs", required=True, help="compressed cpio initramfs")
+    p.add_argument("--tools-dir", default=None, help="dir with kexec_mod.ko, kexec_mod_arm64.ko, kexecctl "
+                                                     "(default firmware/tempboot/kexec)")
+    p.add_argument("--remote-dir", default=REMOTE_STAGE, help=f"remote directory (default {REMOTE_STAGE})")
+    p.set_defaults(func=cmd_kexec_stage)
+
+    p = ksub.add_parser("run", help="load kexec modules under a live helper root and stage or execute an image")
+    p.add_argument("--remote-dir", default=REMOTE_STAGE, help=f"remote directory (default {REMOTE_STAGE})")
+    p.add_argument("--modules-only", action="store_true", help="load modules and verify /dev/kexec, then stop")
+    p.add_argument("--unload", action="store_true", help="unload a previously loaded kexec image")
+    p.add_argument("--entry", default=None, help="entry physical address (hex); never guessed")
+    p.add_argument("--segment", action="append", default=[], metavar="FILE=PHYS",
+                   help="segment file (bare name resolves under remote dir) and its hex physical address; repeatable")
+    p.add_argument("--exec", action="store_true", dest="do_exec", help="call kexecctl exec after load (jumps immediately)")
+    p.set_defaults(func=cmd_kexec_run)
+    return ap
+
+
+def main(argv=None):
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if len(args_list) >= 2 and args_list[0] == "kexec" and args_list[1] == "build":
+        try:
+            return cmd_kexec_build(args_list[2:])
+        except TempbootError as e:
+            print(f"tempboot: {e}", file=sys.stderr)
+            return e.code
+    ap = build_parser()
+    ns = ap.parse_args(args_list)
+    try:
+        return ns.func(ns) or 0
+    except TempbootError as e:
+        print(f"tempboot: {e}", file=sys.stderr)
+        return e.code
+    except KeyboardInterrupt:
+        print("tempboot: interrupted", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
