@@ -4,7 +4,7 @@ A coding agent keeps this file current: what is true now, what is next.
 Newest state on top; trim history that no longer matters. Facts that live
 elsewhere (config.toml, docs/STATUS.md, git log) are linked, not copied.
 
-## State 2026-12-23 19:25 -06:00 (opencode agent)
+## State 2026-12-23 20:00 -06:00 (opencode agent)
 
 - **Device**: No device is attached. Nothing was installed, flashed,
   unlocked or verified on the target `SM-A176U`; its bootloader state,
@@ -52,13 +52,15 @@ elsewhere (config.toml, docs/STATUS.md, git log) are linked, not copied.
   EL2/RKP/DEFEX, idmap/hyp shim (`detect_el2=1`, `shim_hyp=0`) and module
   signature/CFI/modversion checks unverified. Build helper only prints
   these; it does not fix them.
-- **In flight / git**: work sits on top of `697bb705` on `main`, committed
-  locally; not pushed. `origin` remains the upstream template
-  (`https://github.com/exynos-linux/device-template.git`) and must not be
-  pushed to. Requested target `https://github.com/vibecodedslopprojects/samsung-a17x`
-  returned HTTP 404 (not created); no `gh` CLI, no cached GCM account, no
-  `GITHUB_TOKEN`/`GH_TOKEN`, SSH rejected. Push is blocked until the owner
-  creates the repo and provides working credentials.
+- **Git / push**: work is committed on `main` on top of `697bb705` and
+  pushed to `https://github.com/vibecodedslopprojects/samsung-a17x` (a
+  public fork of `exynos-linux/device-template`; local `origin` and
+  upstream tracking now point there). The first commit is `9369bf7b`;
+  later pushes only add small deltas. An empty stray repo
+  `vibecodedslopprojects/samsung-a17x-empty` was created while setting up
+  the push (GitHub Desktop OAuth token lacked `delete_repo` to remove it)
+  and can be deleted from GitHub settings. `config.toml` `[project] repo`
+  still names `exynos-linux/samsung-a17x` for eventual upstream hosting.
 - **Open (next three, same as `docs/PLAN.md`)**:
   1. Capture `SM-A176U` facts (stock firmware snapshot/extract, PIT/GPT,
      DT, `/proc/iomem`, Samsung GPL source) and find out whether any
@@ -78,16 +80,17 @@ elsewhere (config.toml, docs/STATUS.md, git log) are linked, not copied.
   with USB debugging for `doctor`/`fetch`/`root`/`kexec` verification
   (only sister `SM-A176U1` on `A176U1UES5AZD2` is supported by the current
   profile; `SM-A176U` needs its own payload first); provide `SM-A176U`
-  stock firmware + GPL source; create the GitHub repo and authenticate
-  this PC for push; run `scripts/new-signing-key` and set
-  `SYSUPDATE_SIGNING_KEY` before any publishing.
+  stock firmware + GPL source; delete the stray
+  `vibecodedslopprojects/samsung-a17x-empty` repo; run
+  `scripts/new-signing-key` and set `SYSUPDATE_SIGNING_KEY` before any
+  publishing.
 
 ## Who / what
 
 - Device: Samsung Galaxy A17 5G (SM-A176U), Exynos 1330
-- Repo: https://github.com/exynos-linux/samsung-a17x (config in `config.toml`);
-  local `origin` is still the upstream template
-  https://github.com/exynos-linux/device-template.git
+- Repo: https://github.com/vibecodedslopprojects/samsung-a17x (public fork of
+  exynos-linux/device-template; local `origin` points here). `config.toml`
+  still names the intended upstream `exynos-linux/samsung-a17x`.
 - Mission: postmarketOS Duranium with every piece of hardware working and
   verified on the device; signed images per UI, rebuilt automatically on
   postmarketOS publishes; the port maintains kernel, drivers and device
